@@ -75,7 +75,7 @@ class Block(nn.Module):
 @dataclass
 class GPTConfig:
     block_size: int = 256
-    vocab_size: int = 65
+    vocab_size: int = 50257
     n_layer: int = 6
     n_head: int = 6
     n_embed: int = 384
@@ -91,3 +91,104 @@ class GPT(nn.Module):
             ln_f=nn.LayerNorm(config.n_embed),
         ))
         self.head = nn.Linear(config.n_embed, config.vocab_size)
+
+    def forward(self,idx,target=None):
+        #idx is shape of (B,T)
+        B,T=idx.size()
+        assert T<=self.config.block_size ,f"cannot forward sequence of length {T},block size of {self.config.block_size}"
+        #forward the position and token embedding
+        pos=torch.arange(0,T,dtype=torch.long,device=idx.device) #shape T
+        pos_emb=self.transformer.wpe(pos) # shape (T,n_embed)
+        tok_emb=self.transformer.wte(idx) # shape (B,T,n_embed)
+        x=tok_emb+pos_emb
+        #forward the blocks of the transformer
+        for block in self.transformer.h:
+            x=block(x)
+
+        #forward the final layernorm and classifier
+        x=self.transformer.ln_f(x)
+        logits=self.head(x) #(B,T,vocab_size)
+        loss=None
+        if target is not None:
+            loss=F.cross_entropy(logits.view(-1,logits.size(-1)),target.view(-1))
+        return logits,loss
+
+
+#---------------------------------------------------------------------------
+
+device=torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"using device: {device}")
+
+#get data batch
+import tiktoken
+enc=tiktoken.get_encoding('gpt2')
+with open('input.txt','r') as f:
+    text=f.read()
+text=text[:1000]
+tokens=enc.encode(text)
+B,T=4,32
+buf=torch.tensor(tokens[:B*T +1])
+buf=buf.to(device)
+x=buf[:-1].view(B,T)
+y=buf[1:].view(B,T)
+
+#get the logits
+model=GPT(GPTConfig())
+model.to(device)
+# logits,loss=model(x,y)
+optimizer=torch.optim.AdamW(model.parameters(),lr=3e-4)
+for i in range(50):
+    optimizer.zero_grad()
+    logits,loss=model(x,y)
+    loss.backward()
+    optimizer.step()
+    print(f"step: {i}, loss: {loss.item()}")
+# print(loss)
+
+
+
+
+
+import sys; sys.exit(0)
+num_return_sequence=5
+max_length=30
+
+model=GPT(GPTConfig())
+model.eval()
+model.to(device)
+
+#prefix tokens
+import tiktoken
+enc=tiktoken.get_encoding('gpt2')
+tokens=enc.encode("Hello, I'm  language model")
+tokens=torch.tensor(tokens,dtype=torch.long)
+tokens=tokens.unsqueeze(0).repeat(num_return_sequence,1)
+x=tokens.to(device)
+
+
+#generate, right now x is (B,T) where B=5,T=8
+torch.manual_seed(42)
+torch.cuda.manual_seed(42)
+while x.size(1) < max_length :
+    with torch.no_grad():
+        logits=model(x)
+        #keep only the last part
+        logits=logits[:,-1,:]
+        #do the softmax and find the probabilities
+        probs=F.softmax(logits,dim=-1)
+        #keep the top-k sampling and throw out the rest
+        #topk_probs here becomes (5,50) topk_indices becomes (5,50)
+        topk_probs,topk_indices=torch.topk(probs,50,dim=-1)
+        #select a token from the topk probabilites
+        ix=torch.multinomial(topk_probs,1) #(B,1)
+        #gather the corresponding indices
+        xcol=torch.gather(topk_indices,-1,ix) #(B,1)
+        #append the sequence
+        x=torch.cat((x,xcol),dim=1)
+
+#print the generated text
+for i in range(num_return_sequence):
+    tokens=x[i,:max_length].tolist()
+    decoded=enc.decode(tokens)
+    print("> ",decoded)
+
